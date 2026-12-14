@@ -1,101 +1,85 @@
 /** The admin portal's API: doctors, patients, sessions, appointments, logs. */
 import { Router } from 'express';
 import {
-    Doctor, Patient, Specialty, Schedule, Appointment,
-} from '../models/index.js';
+    query, one, run, exists, isUniqueViolation,
+} from '../db.js';
 import { requireRole } from '../middleware/auth.js';
 import { httpError, isId, str } from '../lib/http.js';
 import { today } from '../lib/dates.js';
-import { validateSessionInput, createSession, scheduleCapacity } from '../lib/schedules.js';
-import { deleteDoctor, deletePatient, deleteSchedule } from '../lib/cascade.js';
+import { validateSessionInput, createSession, listSessions } from '../lib/schedules.js';
 import { hashPassword, verifyPassword } from './auth.js';
 import { EMAIL_PATTERN, MIN_PASSWORD_LENGTH } from '../../../shared/constants.js';
 
 const router = Router();
 router.use(requireRole('admin'));
 
-const DOCTOR_POPULATE = { path: 'doctor', select: 'name specialty', populate: { path: 'specialty', select: 'name' } };
-
-function appointmentRow(a) {
-    return {
-        id: String(a._id),
-        patientName: a.patient?.name ?? 'Unknown',
-        doctorName: a.doctor?.name ?? 'Unknown',
-        specialty: a.doctor?.specialty?.name ?? '',
-        date: a.date,
-        start: a.start,
-        end: a.end,
-        status: a.status,
-    };
+/** Appointments matching `where`, with patient, doctor and specialty names. */
+function appointmentRows(where, params, order) {
+    return query(
+        `select a.id, p.name as patient_name, d.name as doctor_name, sp.name as specialty,
+                a.date, a.start_time as start, a.end_time as "end", a.status
+         from appointments a
+         join patients p on p.id = a.patient_id
+         join doctors d on d.id = a.doctor_id
+         join specialties sp on sp.id = d.specialty_id
+         where ${where}
+         order by ${order}`,
+        params,
+    );
 }
 
-async function sessionRows(filter, sort) {
-    const schedules = await Schedule.find(filter).populate('doctor', 'name').lean();
-    const capacity = await scheduleCapacity(schedules);
-    const rows = schedules.map((s) => {
-        const cap = capacity.get(String(s._id));
-        return {
-            id: String(s._id),
-            date: s.date,
-            doctorName: s.doctor?.name ?? 'Unknown',
-            totalSlots: cap.total,
-            bookedSlots: cap.booked,
-            start: cap.start,
-            end: cap.end,
-        };
-    });
-    return rows.sort(sort);
+/** Session rows for the admin tables. */
+async function sessionRows(where, params, order) {
+    const rows = await listSessions(where, params, order);
+    return rows.map((s) => ({
+        id: String(s.id),
+        date: s.date,
+        doctorName: s.doctorName,
+        totalSlots: s.totalSlots,
+        bookedSlots: s.bookedSlots,
+        start: s.start,
+        end: s.end,
+    }));
 }
-
-const byDateAsc = (a, b) => a.date.localeCompare(b.date) || String(a.start).localeCompare(String(b.start));
-const byDateDesc = (a, b) => b.date.localeCompare(a.date);
 
 // ---- Dashboard -----------------------------------------------------------
 
 router.get('/dashboard', async (req, res) => {
     const now = today();
-    const [doctors, patients, specialties, appointments, upcoming] = await Promise.all([
-        Doctor.countDocuments(),
-        Patient.countDocuments(),
-        Specialty.countDocuments(),
-        Appointment.countDocuments(),
-        Appointment.countDocuments({ date: { $gte: now } }),
-    ]);
-    const nextAppointments = await Appointment.find({ date: { $gte: now } })
-        .sort({ date: 1, start: 1 }).limit(6).populate('patient', 'name').populate(DOCTOR_POPULATE).lean();
-    const nextSessions = (await sessionRows({ date: { $gte: now } }, byDateAsc)).slice(0, 6);
-
+    const totals = await one(
+        `select (select count(*)::int from doctors) as doctors,
+                (select count(*)::int from patients) as patients,
+                (select count(*)::int from specialties) as specialties,
+                (select count(*)::int from appointments) as appointments,
+                (select count(*)::int from appointments where date >= $1) as upcoming`,
+        [now],
+    );
     res.json({
         today: now,
         email: req.user.email,
-        totals: { doctors, patients, specialties, appointments, upcoming },
-        nextAppointments: nextAppointments.map(appointmentRow),
-        nextSessions,
+        totals,
+        nextAppointments: await appointmentRows('a.date >= $1', [now], 'a.date, a.start_time limit 6'),
+        nextSessions: await sessionRows('s.date >= $1', [now], 's.date, start limit 6'),
     });
 });
 
 // ---- Doctors -------------------------------------------------------------
 
 router.get('/specialties', async (req, res) => {
-    const specialties = await Specialty.find().sort({ name: 1 }).lean();
-    res.json({ specialties: specialties.map((s) => ({ id: String(s._id), name: s.name })) });
+    res.json({ specialties: await query('select id, name from specialties order by name') });
 });
 
 router.get('/doctors', async (req, res) => {
-    const doctors = await Doctor.find().populate('specialty', 'name').sort({ name: 1 }).lean();
-    res.json({
-        doctors: doctors.map((d) => ({
-            id: String(d._id),
-            name: d.name,
-            email: d.email,
-            contact: d.contact,
-            address: d.address,
-            nmc: d.nmc,
-            specialtyId: d.specialty ? String(d.specialty._id) : '',
-            specialty: d.specialty?.name ?? '',
-        })),
-    });
+    const doctors = await query(
+        `select d.id, d.name, d.email, d.contact, d.address, d.nmc,
+                d.specialty_id, sp.name as specialty
+         from doctors d join specialties sp on sp.id = d.specialty_id
+         order by d.name`,
+    );
+    res.json({ doctors });
 });
+
+const DOCTOR_EMAIL_TAKEN = 'A doctor with this email address already exists.';
 
 router.post('/doctors', async (req, res) => {
     const values = {
@@ -104,7 +88,7 @@ router.post('/doctors', async (req, res) => {
         contact: str(req.body.contact),
         address: str(req.body.address),
         nmc: str(req.body.nmc),
-        specialty: str(req.body.specialtyId),
+        specialtyId: str(req.body.specialtyId),
     };
     const password = typeof req.body.password === 'string' ? req.body.password : '';
 
@@ -112,15 +96,24 @@ router.post('/doctors', async (req, res) => {
     if (Object.values(values).includes('') || password === '') errors.push('Please fill in every field.');
     if (values.email && !EMAIL_PATTERN.test(values.email)) errors.push('Please enter a valid email address.');
     if (password && password.length < MIN_PASSWORD_LENGTH) errors.push(`The password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
-    if (values.specialty && (!isId(values.specialty) || !(await Specialty.exists({ _id: values.specialty })))) {
+    if (values.specialtyId && (!isId(values.specialtyId) || !(await exists('select 1 from specialties where id = $1', [values.specialtyId])))) {
         errors.push('Please choose a specialty.');
     }
-    if (!errors.length && await Doctor.exists({ email: values.email })) {
-        errors.push('A doctor with this email address already exists.');
+    if (!errors.length && await exists('select 1 from doctors where email = $1', [values.email])) {
+        errors.push(DOCTOR_EMAIL_TAKEN);
     }
     if (errors.length) throw httpError(422, 'The doctor could not be added.', { errors });
 
-    await Doctor.create({ ...values, password: await hashPassword(password) });
+    try {
+        await run(
+            `insert into doctors (name, email, contact, address, nmc, specialty_id, password)
+             values ($1, $2, $3, $4, $5, $6, $7)`,
+            [values.name, values.email, values.contact, values.address, values.nmc, values.specialtyId, await hashPassword(password)],
+        );
+    } catch (err) {
+        if (isUniqueViolation(err, 'doctors_email_key')) throw httpError(422, 'The doctor could not be added.', { errors: [DOCTOR_EMAIL_TAKEN] });
+        throw err;
+    }
     res.status(201).json({ ok: true });
 });
 
@@ -131,24 +124,33 @@ router.put('/doctors/:id', async (req, res) => {
         email: str(req.body.email).toLowerCase(),
         contact: str(req.body.contact),
         nmc: str(req.body.nmc),
-        specialty: str(req.body.specialtyId),
+        specialtyId: str(req.body.specialtyId),
     };
     if (!values.name || !values.contact || !values.nmc || !EMAIL_PATTERN.test(values.email)
-        || !isId(values.specialty) || !(await Specialty.exists({ _id: values.specialty }))) {
+        || !isId(values.specialtyId) || !(await exists('select 1 from specialties where id = $1', [values.specialtyId]))) {
         throw httpError(422, 'Please fill in every field with a valid email address.');
     }
     // Email addresses are unique across doctors.
-    if (await Doctor.exists({ email: values.email, _id: { $ne: req.params.id } })) {
-        throw httpError(409, 'Another doctor already uses that email address, so nothing was changed.');
+    const taken = () => httpError(409, 'Another doctor already uses that email address, so nothing was changed.');
+    if (await exists('select 1 from doctors where email = $1 and id <> $2', [values.email, req.params.id])) throw taken();
+    let changed;
+    try {
+        changed = await run(
+            'update doctors set name = $2, email = $3, contact = $4, nmc = $5, specialty_id = $6 where id = $1',
+            [req.params.id, values.name, values.email, values.contact, values.nmc, values.specialtyId],
+        );
+    } catch (err) {
+        if (isUniqueViolation(err, 'doctors_email_key')) throw taken();
+        throw err;
     }
-    const { matchedCount } = await Doctor.updateOne({ _id: req.params.id }, { $set: values });
-    if (!matchedCount) throw httpError(404, 'That doctor could not be found.');
+    if (!changed) throw httpError(404, 'That doctor could not be found.');
     res.json({ ok: true });
 });
 
-// Removes the doctor's sessions, appointments and conversations too.
+// The foreign keys remove the doctor's sessions, appointments, conversations
+// and quick replies too (ON DELETE CASCADE).
 router.delete('/doctors/:id', async (req, res) => {
-    if (!isId(req.params.id) || !(await deleteDoctor(req.params.id))) {
+    if (!isId(req.params.id) || !(await run('delete from doctors where id = $1', [req.params.id]))) {
         throw httpError(404, 'That doctor could not be found.');
     }
     res.json({ ok: true });
@@ -157,25 +159,18 @@ router.delete('/doctors/:id', async (req, res) => {
 // ---- Patients ------------------------------------------------------------
 
 router.get('/patients', async (req, res) => {
-    const patients = await Patient.find().sort({ name: 1 }).lean();
-    const counts = await Appointment.aggregate([{ $group: { _id: '$patient', n: { $sum: 1 } } }]);
-    const countBy = new Map(counts.map((c) => [String(c._id), c.n]));
-    res.json({
-        patients: patients.map((p) => ({
-            id: String(p._id),
-            name: p.name,
-            email: p.email,
-            contact: p.contact,
-            address: p.address,
-            dob: p.dob,
-            appointments: countBy.get(String(p._id)) || 0,
-        })),
-    });
+    const patients = await query(
+        `select p.id, p.name, p.email, p.contact, p.address, p.dob,
+                (select count(*)::int from appointments a where a.patient_id = p.id) as appointments
+         from patients p
+         order by p.name`,
+    );
+    res.json({ patients });
 });
 
 // Removes the patient's appointments, heart checks and conversations too.
 router.delete('/patients/:id', async (req, res) => {
-    if (!isId(req.params.id) || !(await deletePatient(req.params.id))) {
+    if (!isId(req.params.id) || !(await run('delete from patients where id = $1', [req.params.id]))) {
         throw httpError(404, 'That patient could not be found.');
     }
     res.json({ ok: true });
@@ -184,12 +179,16 @@ router.delete('/patients/:id', async (req, res) => {
 // ---- Sessions ------------------------------------------------------------
 
 router.get('/sessions', async (req, res) => {
-    res.json({ today: today(), sessions: await sessionRows({ date: { $gte: today() } }, byDateAsc) });
+    const now = today();
+    res.json({ today: now, sessions: await sessionRows('s.date >= $1', [now], 's.date, start') });
 });
 
 router.get('/doctor-options', async (req, res) => {
-    const doctors = await Doctor.find({}, 'name specialty').populate('specialty', 'name').sort({ name: 1 }).lean();
-    res.json({ doctors: doctors.map((d) => ({ id: String(d._id), name: d.name, specialty: d.specialty?.name ?? '' })) });
+    res.json({
+        doctors: await query(
+            'select d.id, d.name, sp.name as specialty from doctors d join specialties sp on sp.id = d.specialty_id order by d.name',
+        ),
+    });
 });
 
 router.post('/sessions', async (req, res) => {
@@ -199,7 +198,7 @@ router.post('/sessions', async (req, res) => {
     try {
         await createSession(input);
     } catch (err) {
-        if (err.code === 11000) {
+        if (isUniqueViolation(err, 'schedules_one_per_day')) {
             throw httpError(422, 'This session could not be created.', { errors: [`That doctor already has a session on ${input.date}.`] });
         }
         throw err;
@@ -208,30 +207,34 @@ router.post('/sessions', async (req, res) => {
 });
 
 // Allowed even with bookings (doctors are told to ask the admin); the
-// session's appointments are cancelled with it.
+// session's slots and appointments are deleted with it (ON DELETE CASCADE).
 router.delete('/sessions/:id', async (req, res) => {
     if (!isId(req.params.id)) throw httpError(404, 'That session could not be found.');
-    const result = await deleteSchedule(req.params.id);
+    // One statement: count the bookings, then delete. A data-modifying "with"
+    // runs against the same snapshot, so the count is of what was removed.
+    const result = await one(
+        `with gone as (delete from schedules where id = $1 returning id)
+         select (select count(*)::int from gone) as deleted,
+                (select count(*)::int from appointments where schedule_id = $1) as cancelled_appointments`,
+        [req.params.id],
+    );
     if (!result.deleted) throw httpError(404, 'That session could not be found.');
-    res.json(result);
+    res.json({ deleted: true, cancelledAppointments: result.cancelledAppointments });
 });
 
 // ---- Appointments and logs -----------------------------------------------
 
 router.get('/appointments', async (req, res) => {
-    const appointments = await Appointment.find({ date: { $gte: today() } })
-        .sort({ date: 1, start: 1 }).populate('patient', 'name').populate(DOCTOR_POPULATE).lean();
-    res.json({ today: today(), appointments: appointments.map(appointmentRow) });
+    const now = today();
+    res.json({ today: now, appointments: await appointmentRows('a.date >= $1', [now], 'a.date, a.start_time') });
 });
 
 router.get('/logs', async (req, res) => {
     const now = today();
-    const appointments = await Appointment.find({ date: { $lt: now } })
-        .sort({ date: -1, start: -1 }).populate('patient', 'name').populate(DOCTOR_POPULATE).lean();
     res.json({
         today: now,
-        appointments: appointments.map(appointmentRow),
-        sessions: await sessionRows({ date: { $lt: now } }, byDateDesc),
+        appointments: await appointmentRows('a.date < $1', [now], 'a.date desc, a.start_time desc'),
+        sessions: await sessionRows('s.date < $1', [now], 's.date desc'),
     });
 });
 
@@ -248,8 +251,7 @@ router.put('/password', async (req, res) => {
     if (!(await verifyPassword(current, req.user.password))) {
         throw httpError(422, 'Your current password was not correct, so nothing was changed.');
     }
-    req.user.password = await hashPassword(password);
-    await req.user.save();
+    await run('update admins set password = $1 where id = $2', [await hashPassword(password), req.user.id]);
     res.json({ ok: true });
 });
 

@@ -6,7 +6,7 @@
  * migrated from MySQL before it was scored, or saved while the model file was
  * missing) is scored the next time it is shown.
  */
-import { Reading } from '../models/index.js';
+import { run } from '../db.js';
 import { scoreReading } from '../ml/predict.js';
 import { ASSESSMENT_FIELD_NAMES, isHighRisk } from '../../../shared/assessment.js';
 
@@ -20,14 +20,16 @@ export function safeScore(values) {
     }
 }
 
-/** Fill in missing risk scores, saving them. Mutates and returns the lean docs. */
+const saveScore = (id, riskScore) => run('update readings set risk_score = $1 where id = $2', [riskScore, id]);
+
+/** Fill in missing risk scores, saving them. Mutates and returns the rows. */
 export async function ensureRiskScores(readings) {
     for (const reading of readings) {
         if (reading.riskScore === null || reading.riskScore === undefined) {
             const result = safeScore(reading);
             if (result) {
                 reading.riskScore = result.riskScore;
-                await Reading.updateOne({ _id: reading._id }, { $set: { riskScore: result.riskScore } });
+                await saveScore(reading.id, result.riskScore);
             } else {
                 reading.riskScore = null;
             }
@@ -44,11 +46,11 @@ export function readingValues(reading) {
 /** Summary row: for history tables, share pickers and chat cards. */
 export function readingSummary(reading) {
     return {
-        id: String(reading._id),
+        id: String(reading.id),
         number: reading.number ?? null,
         takenAt: reading.takenAt,
         riskScore: reading.riskScore ?? null,
-        shared: Boolean(reading.appointment),
+        shared: Boolean(reading.appointmentId),
         values: readingValues(reading),
     };
 }
@@ -64,7 +66,7 @@ export async function assessReading(reading) {
     if (!result) return null;
     if (reading.riskScore === null || reading.riskScore === undefined) {
         reading.riskScore = result.riskScore;
-        await Reading.updateOne({ _id: reading._id }, { $set: { riskScore: result.riskScore } });
+        await saveScore(reading.id, result.riskScore);
     }
     return {
         riskScore: reading.riskScore,

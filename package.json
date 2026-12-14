@@ -2,7 +2,7 @@
   "name": "daaktarsahab",
   "private": true,
   "type": "module",
-  "description": "DaaktarSahab: heart checks and doctor appointments (MERN).",
+  "description": "DaaktarSahab: heart checks and doctor appointments (React, Express, PostgreSQL).",
   "workspaces": [
     "server",
     "client"
@@ -11,6 +11,7 @@
     "dev": "concurrently -k -n api,web -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm run build -w client",
     "start": "npm run start -w server",
+    "db:setup": "npm run db:setup -w server",
     "seed": "npm run seed -w server",
     "migrate:mysql": "npm run migrate:mysql -w server",
     "train-model": "npm run train-model -w server",

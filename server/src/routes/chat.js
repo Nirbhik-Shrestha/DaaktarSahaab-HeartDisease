@@ -24,20 +24,13 @@
  */
 import { Router } from 'express';
 import multer from 'multer';
-import { randomBytes } from 'node:crypto';
-import { mkdir, writeFile, stat } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
-import path from 'node:path';
-import mongoose from 'mongoose';
 import {
-    Conversation, Message, Reading, Appointment, QuickReply,
-} from '../models/index.js';
+    query, one, run, transaction,
+} from '../db.js';
 import { currentAccount } from '../middleware/auth.js';
 import { httpError, isId } from '../lib/http.js';
 import { today, ageOn } from '../lib/dates.js';
-import { removeAttachmentFile } from '../lib/cascade.js';
 import { ensureRiskScores } from '../lib/readings.js';
-import { config } from '../config.js';
 import {
     CHAT_MAX_LENGTH, CHAT_PREVIEW_LENGTH, CHAT_PAGE_SIZE, CHAT_UPLOAD_LIMIT, CHAT_UPLOAD_TYPES,
     CHAT_QUICK_REPLY_MAX_LENGTH, CHAT_QUICK_REPLY_LIMIT,
@@ -54,7 +47,8 @@ export const SUGGESTED_REPLIES = [
     'If your symptoms get worse, call 102 or go to the nearest hospital straight away.',
 ];
 
-const OWNER = { patient: 'patient', doctor: 'doctor' };
+// The conversations column that holds the signed-in user's id.
+const OWNER = { patient: 'patient_id', doctor: 'doctor_id' };
 const other = (role) => (role === 'patient' ? 'doctor' : 'patient');
 const chars = (text) => [...text].length;
 const sizeLabel = (bytes) => (bytes >= 1048576 ? `${Math.round(bytes / 104857.6) / 10} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
@@ -72,10 +66,16 @@ router.use(async (req, res, next) => {
 /** The conversation, only if the signed-in user is part of it. */
 async function findConversation(req, cid) {
     if (!isId(cid)) return null;
-    return Conversation.findOne({ _id: cid, [OWNER[req.role]]: req.user._id })
-        .populate('patient', 'name dob')
-        .populate({ path: 'doctor', select: 'name specialty', populate: { path: 'specialty', select: 'name' } })
-        .lean();
+    return one(
+        `select c.id, c.created_at, p.id as patient_id, p.name as patient_name, p.dob as patient_dob,
+                d.id as doctor_id, d.name as doctor_name, sp.name as specialty
+         from conversations c
+         join patients p on p.id = c.patient_id
+         join doctors d on d.id = c.doctor_id
+         join specialties sp on sp.id = d.specialty_id
+         where c.id = $1 and c.${OWNER[req.role]} = $2`,
+        [cid, req.user.id],
+    );
 }
 
 async function requireConversation(req) {
@@ -87,45 +87,47 @@ async function requireConversation(req) {
 
 // ---- Formatting ----------------------------------------------------------
 
-function formatMessage(m, role, readings) {
+// Messages with their attachment's details (not its bytes) and the shared
+// reading's date and score. Left joins: most messages have neither.
+const MESSAGE_SELECT = `
+    select m.id, m.sender_role, m.kind, m.body, m.created_at, m.reading_id,
+           f.original_name as file_name, f.mime as file_mime, f.size as file_size,
+           r.taken_at as reading_taken_at, r.risk_score as reading_risk_score
+    from messages m
+    left join attachments f on f.message_id = m.id
+    left join readings r on r.id = m.reading_id`;
+
+function formatMessage(m, role) {
     const message = {
-        id: String(m._id),
+        id: String(m.id),
         mine: m.senderRole === role,
         body: m.body,
         createdAt: m.createdAt,
         attachment: null,
         assessment: null,
     };
-    if (m.attachment) {
+    if (m.fileName !== null) {
         message.attachment = {
-            url: `/api/chat/files/${m._id}`,
-            name: m.attachment.originalName,
-            size: sizeLabel(m.attachment.size),
-            image: m.attachment.mime.startsWith('image/'),
+            url: `/api/chat/files/${m.id}`,
+            name: m.fileName,
+            size: sizeLabel(m.fileSize),
+            image: m.fileMime.startsWith('image/'),
         };
     }
     if (m.kind === 'assessment') {
-        const reading = m.reading ? readings.get(String(m.reading)) : null;
         // The patient opens their own result page; the doctor gets the chat
         // share view, which checks the reading was posted to them.
-        message.assessment = reading
-            ? { available: true, readingId: String(reading._id), takenAt: reading.takenAt, riskScore: reading.riskScore ?? null }
+        message.assessment = m.readingId
+            ? { available: true, readingId: String(m.readingId), takenAt: m.readingTakenAt, riskScore: m.readingRiskScore ?? null }
             : { available: false };
     }
     return message;
 }
 
-async function formatMessages(list, role) {
-    const ids = list.filter((m) => m.kind === 'assessment' && m.reading).map((m) => m.reading);
-    const readings = ids.length ? await Reading.find({ _id: { $in: ids } }, 'takenAt riskScore').lean() : [];
-    const byId = new Map(readings.map((r) => [String(r._id), r]));
-    return list.map((m) => formatMessage(m, role, byId));
-}
-
 function preview(m) {
     let text;
     if (m.kind === 'assessment') text = 'Shared a heart check';
-    else if (m.body === '' && m.attachment) text = `Attachment: ${m.attachment.originalName}`;
+    else if (m.body === '' && m.fileName) text = `Attachment: ${m.fileName}`;
     else text = m.body.replace(/\s+/gu, ' ');
     const list = [...text];
     return list.length > CHAT_PREVIEW_LENGTH ? `${list.slice(0, CHAT_PREVIEW_LENGTH).join('').trimEnd()}…` : text;
@@ -134,45 +136,60 @@ function preview(m) {
 // ---- List and unread -----------------------------------------------------
 
 async function unreadTotal(req) {
-    const ids = await Conversation.find({ [OWNER[req.role]]: req.user._id }).distinct('_id');
-    return Message.countDocuments({ conversation: { $in: ids }, senderRole: other(req.role), readAt: null });
+    const { n } = await one(
+        `select count(*)::int as n
+         from messages m join conversations c on c.id = m.conversation_id
+         where c.${OWNER[req.role]} = $1 and m.sender_role = $2 and m.read_at is null`,
+        [req.user.id, other(req.role)],
+    );
+    return n;
 }
 
 router.get('/conversations', async (req, res) => {
     const role = req.role;
-    const conversations = await Conversation.find({ [OWNER[role]]: req.user._id })
-        .populate('patient', 'name')
-        .populate({ path: 'doctor', select: 'name specialty', populate: { path: 'specialty', select: 'name' } })
-        .lean();
-    const stats = await Message.aggregate([
-        { $match: { conversation: { $in: conversations.map((c) => c._id) } } },
-        { $sort: { _id: -1 } },
-        {
-            $group: {
-                _id: '$conversation',
-                last: { $first: '$$ROOT' },
-                unread: { $sum: { $cond: [{ $and: [{ $eq: ['$senderRole', other(role)] }, { $eq: ['$readAt', null] }] }, 1, 0] } },
-            },
-        },
-    ]);
-    const statsBy = new Map(stats.map((s) => [String(s._id), s]));
+    // "left join lateral" runs the inner query once per conversation, so
+    // each row gets its own newest message (or nulls when there is none).
+    const rows = await query(
+        `select c.id, c.created_at, p.name as patient_name, d.name as doctor_name, sp.name as specialty,
+                last.sender_role as last_sender_role, last.kind as last_kind, last.body as last_body,
+                last.file_name as last_file_name, last.created_at as last_created_at,
+                (select count(*)::int from messages u
+                  where u.conversation_id = c.id and u.sender_role = $2 and u.read_at is null) as unread
+         from conversations c
+         join patients p on p.id = c.patient_id
+         join doctors d on d.id = c.doctor_id
+         join specialties sp on sp.id = d.specialty_id
+         left join lateral (
+             select m.sender_role, m.kind, m.body, m.created_at, f.original_name as file_name
+             from messages m left join attachments f on f.message_id = m.id
+             where m.conversation_id = c.id
+             order by m.id desc
+             limit 1
+         ) last on true
+         where c.${OWNER[role]} = $1
+         order by coalesce(last.created_at, c.created_at) desc, c.id desc`,
+        [req.user.id, other(role)],
+    );
 
     let total = 0;
-    const list = conversations.map((c) => {
-        const s = statsBy.get(String(c._id));
-        total += s ? s.unread : 0;
+    const conversations = rows.map((c) => {
+        total += c.unread;
+        const hasLast = c.lastCreatedAt !== null;
         return {
-            id: String(c._id),
+            id: String(c.id),
             // A patient sees the doctor (with specialty); a doctor sees the patient.
-            name: role === 'patient' ? `Dr. ${c.doctor?.name ?? ''}` : (c.patient?.name ?? ''),
-            subtitle: role === 'patient' ? (c.doctor?.specialty?.name ?? '') : '',
-            last: s ? { preview: preview(s.last), mine: s.last.senderRole === role, at: s.last.createdAt } : null,
-            unread: s ? s.unread : 0,
-            activeAt: s ? s.last.createdAt : c.createdAt,
+            name: role === 'patient' ? `Dr. ${c.doctorName}` : c.patientName,
+            subtitle: role === 'patient' ? c.specialty : '',
+            last: hasLast ? {
+                preview: preview({ kind: c.lastKind, body: c.lastBody, fileName: c.lastFileName }),
+                mine: c.lastSenderRole === role,
+                at: c.lastCreatedAt,
+            } : null,
+            unread: c.unread,
+            activeAt: hasLast ? c.lastCreatedAt : c.createdAt,
         };
     });
-    list.sort((a, b) => new Date(b.activeAt) - new Date(a.activeAt) || b.id.localeCompare(a.id));
-    res.json({ conversations: list, unread: total });
+    res.json({ conversations, unread: total });
 });
 
 router.get('/unread', async (req, res) => {
@@ -182,7 +199,8 @@ router.get('/unread', async (req, res) => {
 // ---- Messages ------------------------------------------------------------
 
 /**
- * One page of messages, oldest first.
+ * One page of messages, oldest first. Message ids only ever grow, so "after
+ * id X" is "newer than X".
  *
  *   ?after=<id>   the messages after it (polling forward); marks them read
  *   ?before=<id>  the page just before it ("Load older messages")
@@ -193,20 +211,23 @@ router.get('/conversations/:cid/messages', async (req, res) => {
     const { after, before } = req.query;
     if ((after && !isId(after)) || (before && !isId(before))) throw httpError(400, 'Invalid position.');
 
-    const filter = { conversation: conversation._id };
     let rows;
     let hasOlder = false;
     if (after) {
-        filter._id = { $gt: new mongoose.Types.ObjectId(after) };
-        rows = await Message.find(filter).sort({ _id: 1 }).limit(CHAT_PAGE_SIZE).lean();
+        rows = await query(`${MESSAGE_SELECT} where m.conversation_id = $1 and m.id > $2 order by m.id limit $3`,
+            [conversation.id, after, CHAT_PAGE_SIZE]);
     } else {
-        if (before) filter._id = { $lt: new mongoose.Types.ObjectId(before) };
+        const params = [conversation.id, CHAT_PAGE_SIZE + 1];
+        if (before) params.push(before);
         // One extra row tells us whether anything older is left.
-        rows = await Message.find(filter).sort({ _id: -1 }).limit(CHAT_PAGE_SIZE + 1).lean();
+        rows = await query(
+            `${MESSAGE_SELECT} where m.conversation_id = $1 ${before ? 'and m.id < $3' : ''} order by m.id desc limit $2`,
+            params,
+        );
         hasOlder = rows.length > CHAT_PAGE_SIZE;
         rows = rows.slice(0, CHAT_PAGE_SIZE).reverse();
     }
-    const messages = await formatMessages(rows, req.role);
+    const messages = rows.map((m) => formatMessage(m, req.role));
 
     if (before) {
         return res.json({ messages, hasOlder });
@@ -215,19 +236,22 @@ router.get('/conversations/:cid/messages', async (req, res) => {
     // Mark the other side's messages read, up to the newest one actually
     // delivered: a message that arrives in between still counts as unread.
     if (rows.length) {
-        await Message.updateMany(
-            { conversation: conversation._id, senderRole: other(req.role), readAt: null, _id: { $lte: rows[rows.length - 1]._id } },
-            { $set: { readAt: new Date() } },
+        await run(
+            `update messages set read_at = now()
+             where conversation_id = $1 and sender_role = $2 and read_at is null and id <= $3`,
+            [conversation.id, other(req.role), rows[rows.length - 1].id],
         );
     }
 
     // My newest message the other side has read, for "Seen".
-    const seen = await Message.findOne(
-        { conversation: conversation._id, senderRole: req.role, readAt: { $ne: null } },
-        'readAt',
-    ).sort({ _id: -1 }).lean();
+    const seen = await one(
+        `select id, read_at from messages
+         where conversation_id = $1 and sender_role = $2 and read_at is not null
+         order by id desc limit 1`,
+        [conversation.id, req.role],
+    );
 
-    const response = { messages, seen: seen ? { id: String(seen._id), at: seen.readAt } : null };
+    const response = { messages, seen: seen ? { id: String(seen.id), at: seen.readAt } : null };
     if (!after) response.hasOlder = hasOlder;
     // A full page means more are waiting: the browser asks again at once.
     response.more = Boolean(after) && rows.length >= CHAT_PAGE_SIZE;
@@ -242,48 +266,53 @@ router.get('/conversations/:cid/messages', async (req, res) => {
  */
 router.get('/conversations/:cid/context', async (req, res) => {
     const conversation = await requireConversation(req);
-    const pid = conversation.patient._id;
-    const did = conversation.doctor._id;
+    const pid = conversation.patientId;
+    const did = conversation.doctorId;
     const now = today();
 
-    const next = await Appointment.findOne({ patient: pid, doctor: did, date: { $gte: now }, status: 'booked' })
-        .sort({ date: 1, start: 1 }).lean();
-    const last = await Appointment.findOne({
-        patient: pid, doctor: did, $or: [{ date: { $lt: now } }, { status: { $ne: 'booked' } }],
-    }).sort({ date: -1, start: -1 }).lean();
-
-    const context = {
-        next: next ? { date: next.date, start: next.start } : null,
-        last: last ? { date: last.date, start: last.start, status: last.status } : null,
-    };
+    const next = await one(
+        `select date, start_time as start from appointments
+         where patient_id = $1 and doctor_id = $2 and date >= $3 and status = 'booked'
+         order by date, start_time limit 1`,
+        [pid, did, now],
+    );
+    const last = await one(
+        `select date, start_time as start, status from appointments
+         where patient_id = $1 and doctor_id = $2 and (date < $3 or status <> 'booked')
+         order by date desc, start_time desc limit 1`,
+        [pid, did, now],
+    );
+    const context = { next, last };
 
     if (req.role === 'doctor') {
-        context.age = ageOn(conversation.patient.dob, now);
-        const appointmentIds = await Appointment.find({ patient: pid, doctor: did }).distinct('_id');
-        const viaAppointment = await Reading.find({ patient: pid, appointment: { $in: appointmentIds } }).lean();
-        const posted = await Message.find({ conversation: conversation._id, kind: 'assessment', senderRole: 'patient', reading: { $ne: null } }, 'reading').lean();
-        const viaChat = posted.length
-            ? await Reading.find({ _id: { $in: posted.map((m) => m.reading) }, patient: pid }).lean()
-            : [];
+        context.age = ageOn(conversation.patientDob, now);
+        // Readings shared with this doctor either way, newest first. "union
+        // all" stacks the two lists; a reading shared both ways appears twice
+        // and the appointment route (via = 0) wins the tie.
+        const pick = await one(
+            `select * from (
+                 select r.*, r.appointment_id as via_appointment_id, null::bigint as via_message_id, 0 as via
+                 from readings r join appointments a on a.id = r.appointment_id
+                 where r.patient_id = $1 and a.doctor_id = $2
+               union all
+                 select r.*, null::bigint, max(m.id), 1
+                 from readings r join messages m on m.reading_id = r.id
+                 where r.patient_id = $1 and m.conversation_id = $3
+                   and m.kind = 'assessment' and m.sender_role = 'patient'
+                 group by r.id
+             ) shared
+             order by taken_at desc, id desc, via
+             limit 1`,
+            [pid, did, conversation.id],
+        );
 
-        const candidates = [
-            ...viaAppointment.map((r) => ({ reading: r, appointmentId: String(r.appointment), messageId: null })),
-            ...viaChat.map((r) => ({
-                reading: r,
-                appointmentId: null,
-                // The newest message that posted this reading.
-                messageId: String(posted.filter((m) => String(m.reading) === String(r._id)).map((m) => m._id).sort().pop()),
-            })),
-        ].sort((a, b) => new Date(b.reading.takenAt) - new Date(a.reading.takenAt) || String(b.reading._id).localeCompare(String(a.reading._id)));
-
-        if (candidates.length) {
-            const pick = candidates[0];
-            await ensureRiskScores([pick.reading]);
+        if (pick) {
+            await ensureRiskScores([pick]);
             context.check = {
-                takenAt: pick.reading.takenAt,
-                riskScore: pick.reading.riskScore ?? null,
-                appointmentId: pick.appointmentId,
-                messageId: pick.messageId,
+                takenAt: pick.takenAt,
+                riskScore: pick.riskScore ?? null,
+                appointmentId: pick.viaAppointmentId,
+                messageId: pick.viaMessageId,
             };
         } else {
             context.check = null;
@@ -339,16 +368,15 @@ router.post('/conversations/:cid/messages', parseUpload, async (req, res) => {
     // Only a patient shares readings, and only their own (checked below).
     const readingId = req.role === 'patient' && isId(req.body.readingId) ? req.body.readingId : null;
 
-    if (!body.isWellFormed()) throw httpError(422, 'That message contains characters that cannot be sent.');
+    // Postgres text cannot hold the NUL character.
+    if (!body.isWellFormed() || body.includes('\0')) throw httpError(422, 'That message contains characters that cannot be sent.');
     if (!body && !file && !readingId) throw httpError(422, 'Please type a message.');
     if (chars(body) > CHAT_MAX_LENGTH) throw httpError(422, `Messages can be at most ${CHAT_MAX_LENGTH} characters.`);
 
     const conversation = await requireConversation(req);
 
-    let reading = null;
-    if (readingId) {
-        reading = await Reading.findOne({ _id: readingId, patient: conversation.patient._id }).lean();
-        if (!reading) throw httpError(404, 'That heart check could not be found.');
+    if (readingId && !(await one('select id from readings where id = $1 and patient_id = $2', [readingId, conversation.patientId]))) {
+        throw httpError(404, 'That heart check could not be found.');
     }
 
     let attachment = null;
@@ -356,30 +384,29 @@ router.post('/conversations/:cid/messages', parseUpload, async (req, res) => {
         const mime = sniffMime(file.buffer);
         if (!mime || !CHAT_UPLOAD_TYPES[mime]) throw httpError(415, 'Only photos (JPG, PNG, WebP) and PDF files can be sent.');
         if (!file.size) throw httpError(400, 'The file could not be uploaded. Please try again.');
-        const extension = CHAT_UPLOAD_TYPES[mime];
-        const storedName = `${randomBytes(16).toString('hex')}.${extension}`;
-        await mkdir(config.uploadDir, { recursive: true });
-        await writeFile(path.join(config.uploadDir, storedName), file.buffer, { mode: 0o600 });
-        attachment = { storedName, originalName: cleanFileName(file.originalname, extension), mime, size: file.size };
+        attachment = { name: cleanFileName(file.originalname, CHAT_UPLOAD_TYPES[mime]), mime, size: file.size, data: file.buffer };
     }
 
-    let message;
-    try {
-        message = await Message.create({
-            conversation: conversation._id,
-            senderRole: req.role,
-            kind: reading ? 'assessment' : 'text',
-            body,
-            reading: reading ? reading._id : null,
-            attachment,
-        });
-    } catch (err) {
-        if (attachment) await removeAttachmentFile(attachment.storedName);
-        throw err;
-    }
+    // The message and its file are saved together or not at all.
+    const messageId = await transaction(async (client) => {
+        const message = await one(
+            `insert into messages (conversation_id, sender_role, kind, body, reading_id)
+             values ($1, $2, $3, $4, $5) returning id`,
+            [conversation.id, req.role, readingId ? 'assessment' : 'text', body, readingId],
+            client,
+        );
+        if (attachment) {
+            await run(
+                'insert into attachments (message_id, original_name, mime, size, data) values ($1, $2, $3, $4, $5)',
+                [message.id, attachment.name, attachment.mime, attachment.size, attachment.data],
+                client,
+            );
+        }
+        return message.id;
+    });
 
-    const [formatted] = await formatMessages([message.toObject()], req.role);
-    res.status(201).json({ message: formatted });
+    const saved = await one(`${MESSAGE_SELECT} where m.id = $1`, [messageId]);
+    res.status(201).json({ message: formatMessage(saved, req.role) });
 });
 
 // ---- Attachments ---------------------------------------------------------
@@ -387,24 +414,23 @@ router.post('/conversations/:cid/messages', parseUpload, async (req, res) => {
 router.get('/files/:messageId', async (req, res) => {
     const notFound = () => httpError(404, 'File not found.');
     if (!isId(req.params.messageId)) throw notFound();
-    const message = await Message.findOne({ _id: req.params.messageId, attachment: { $ne: null } }).lean();
-    if (!message) throw notFound();
-    // The ownership check: the message must be in one of the user's conversations.
-    if (!(await Conversation.exists({ _id: message.conversation, [OWNER[req.role]]: req.user._id }))) throw notFound();
+    // The ownership check is in the query: the message must be in one of the
+    // user's conversations.
+    const file = await one(
+        `select f.original_name, f.mime, f.data
+         from attachments f
+         join messages m on m.id = f.message_id
+         join conversations c on c.id = m.conversation_id
+         where f.message_id = $1 and c.${OWNER[req.role]} = $2`,
+        [req.params.messageId, req.user.id],
+    );
+    if (!file) throw notFound();
 
-    const { storedName, originalName, mime } = message.attachment;
-    const file = path.join(config.uploadDir, path.basename(storedName));
-    let info;
-    try {
-        info = await stat(file);
-    } catch {
-        throw notFound();
-    }
-
+    const { originalName, mime, data } = file;
     const ascii = originalName.replace(/[^A-Za-z0-9._-]+/g, '_');
     res.set({
         'Content-Type': mime,
-        'Content-Length': String(info.size),
+        'Content-Length': String(data.length),
         'Cache-Control': 'private, max-age=86400',
         'X-Content-Type-Options': 'nosniff',
         // Shown in the browser (photos, PDFs), with the sender's file name on save.
@@ -415,18 +441,18 @@ router.get('/files/:messageId', async (req, res) => {
         // for PDFs: it would also block the browser's built-in PDF viewer.
         res.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'");
     }
-    createReadStream(file).pipe(res);
+    res.end(data);
 });
 
 // ---- Patients: readings to share -----------------------------------------
 
 router.get('/readings', async (req, res) => {
     if (req.role !== 'patient') throw httpError(400, 'Unknown action.');
-    const readings = await ensureRiskScores(
-        await Reading.find({ patient: req.user._id }, 'takenAt riskScore age sex cp trestbps chol fbs restecg thalach exang oldpeak slope ca thal')
-            .sort({ takenAt: -1, _id: -1 }).limit(20).lean(),
-    );
-    res.json({ readings: readings.map((r) => ({ id: String(r._id), takenAt: r.takenAt, riskScore: r.riskScore ?? null })) });
+    const readings = await ensureRiskScores(await query(
+        'select * from readings where patient_id = $1 order by taken_at desc, id desc limit 20',
+        [req.user.id],
+    ));
+    res.json({ readings: readings.map((r) => ({ id: String(r.id), takenAt: r.takenAt, riskScore: r.riskScore ?? null })) });
 });
 
 // ---- Doctors: quick replies ----------------------------------------------
@@ -437,28 +463,33 @@ function doctorOnly(req) {
 
 router.get('/replies', async (req, res) => {
     doctorOnly(req);
-    const saved = await QuickReply.find({ doctor: req.user._id }).sort({ _id: 1 }).lean();
-    res.json({ suggested: SUGGESTED_REPLIES, saved: saved.map((r) => ({ id: String(r._id), body: r.body })) });
+    const saved = await query('select id, body from quick_replies where doctor_id = $1 order by id', [req.user.id]);
+    res.json({ suggested: SUGGESTED_REPLIES, saved });
 });
 
 router.post('/replies', async (req, res) => {
     doctorOnly(req);
     const body = (typeof req.body.body === 'string' ? req.body.body : '').replace(/\r\n?/g, '\n').trim();
-    if (!body.isWellFormed()) throw httpError(422, 'That message contains characters that cannot be sent.');
+    if (!body.isWellFormed() || body.includes('\0')) throw httpError(422, 'That message contains characters that cannot be sent.');
     if (!body) throw httpError(422, 'Please type a message.');
     if (chars(body) > CHAT_QUICK_REPLY_MAX_LENGTH) throw httpError(422, `Quick replies can be at most ${CHAT_QUICK_REPLY_MAX_LENGTH} characters.`);
-    if (await QuickReply.countDocuments({ doctor: req.user._id }) >= CHAT_QUICK_REPLY_LIMIT) {
-        throw httpError(422, `You can save up to ${CHAT_QUICK_REPLY_LIMIT} quick replies.`);
-    }
-    const reply = await QuickReply.create({ doctor: req.user._id, body });
-    res.status(201).json({ reply: { id: String(reply._id), body: reply.body } });
+    // Inserted only while the doctor is under the limit (no row = full).
+    const reply = await one(
+        `insert into quick_replies (doctor_id, body)
+         select $1, $2
+         where (select count(*) from quick_replies where doctor_id = $1) < $3
+         returning id, body`,
+        [req.user.id, body, CHAT_QUICK_REPLY_LIMIT],
+    );
+    if (!reply) throw httpError(422, `You can save up to ${CHAT_QUICK_REPLY_LIMIT} quick replies.`);
+    res.status(201).json({ reply });
 });
 
 router.delete('/replies/:id', async (req, res) => {
     doctorOnly(req);
     if (!isId(req.params.id)) throw httpError(404, 'Quick reply not found.');
-    const { deletedCount } = await QuickReply.deleteOne({ _id: req.params.id, doctor: req.user._id });
-    if (!deletedCount) throw httpError(404, 'Quick reply not found.');
+    const deleted = await run('delete from quick_replies where id = $1 and doctor_id = $2', [req.params.id, req.user.id]);
+    if (!deleted) throw httpError(404, 'Quick reply not found.');
     res.json({ deleted: req.params.id });
 });
 

@@ -19,11 +19,14 @@ if (!jwtSecret) {
 export const config = {
     isProduction,
     port: Number(process.env.PORT) || 5000,
-    mongoUri: process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/daaktarsahab',
+    // Postgres connection string. For Supabase on Vercel, use the transaction
+    // pooler URI (Connect -> Transaction pooler, port 6543).
+    databaseUrl: process.env.DATABASE_URL || 'postgres://postgres:postgres@127.0.0.1:5432/daaktarsahab',
+    // Optional: the server's CA certificate (PEM text), to verify the TLS link.
+    databaseCa: process.env.DATABASE_CA ? process.env.DATABASE_CA.replace(/\\n/g, '\n') : null,
+    // Serverless functions each hold their own pool, so keep them small there.
+    databasePoolMax: Number(process.env.DATABASE_POOL_MAX) || (process.env.VERCEL ? 3 : 10),
     jwtSecret,
-    // Where chat attachments are kept. Not served statically: only the chat
-    // API streams a file, and only to the two people in the conversation.
-    uploadDir: process.env.UPLOAD_DIR || path.resolve(here, '..', 'uploads', 'chat'),
     // The demo has no email service, so the forgot-password page shows the
     // reset link on screen, as the PHP version did. Never do that in production.
     showResetLinks: process.env.SHOW_RESET_LINKS

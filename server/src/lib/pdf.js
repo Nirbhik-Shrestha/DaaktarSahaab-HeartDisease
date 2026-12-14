@@ -61,7 +61,7 @@ export function buildAssessmentPdf({ patient, reading, assessment }) {
     keyValue('Name', patient.name);
     keyValue('Date of birth', dobLabel(patient.dob));
     keyValue('Assessment taken', stamp(taken));
-    keyValue('Reference', `Assessment #${reading.number ?? String(reading._id).slice(-6).toUpperCase()}`);
+    keyValue('Reference', `Assessment #${reading.number ?? String(reading.id)}`);
 
     // ---- Result panel, tinted with a coloured edge like the on-screen card
     sectionTitle('Result');
@@ -162,6 +162,6 @@ export function buildAssessmentPdf({ patient, reading, assessment }) {
     }
     doc.end();
 
-    const ref = reading.number ?? String(reading._id).slice(-6);
+    const ref = reading.number ?? String(reading.id);
     return { filename: `heart-assessment-${dayStamp.format(taken)}-${ref}.pdf`, stream: doc };
 }

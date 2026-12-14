@@ -63,6 +63,15 @@ export function createApp() {
         if (err.type === 'entity.too.large') {
             return res.status(413).json({ error: 'That request is too large.' });
         }
+        // Postgres error codes (https://www.postgresql.org/docs/current/errcodes-appendix.html).
+        if (err.code === '22021') {
+            // Text with a character Postgres cannot store (the NUL character).
+            return res.status(400).json({ error: 'That contains characters that cannot be saved.' });
+        }
+        if (err.code === '23503') {
+            // A foreign key: something referred to was deleted a moment ago.
+            return res.status(409).json({ error: 'Something this refers to no longer exists. Please refresh the page and try again.' });
+        }
         console.error(err);
         res.status(500).json({ error: 'Something went wrong. Please try again.' });
     });

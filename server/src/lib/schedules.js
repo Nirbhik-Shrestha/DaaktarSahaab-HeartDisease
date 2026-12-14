@@ -1,10 +1,11 @@
 /**
  * Shared session (schedule) rules.
  *
- * Admins and doctors both create sessions, so the validation and the
- * slot-building live here rather than being duplicated and drifting apart.
+ * Admins and doctors both create sessions, so the validation, the
+ * slot-building and the listing query live here rather than being duplicated
+ * and drifting apart.
  */
-import { Doctor, Schedule, Appointment } from '../models/index.js';
+import { query, exists } from '../db.js';
 import { MAX_SLOTS_PER_SESSION } from '../../../shared/constants.js';
 import { isId } from './http.js';
 import { today, isValidDate, parseTime, formatMinutes } from './dates.js';
@@ -17,7 +18,7 @@ export async function validateSessionInput({ doctorId, date, startTime, slots })
     let doctorOk = false;
     if (!isId(doctorId)) {
         errors.push('Please choose a doctor.');
-    } else if (!(await Doctor.exists({ _id: doctorId }))) {
+    } else if (!(await exists('select 1 from doctors where id = $1', [doctorId]))) {
         errors.push('That doctor no longer exists.');
     } else {
         doctorOk = true;
@@ -50,61 +51,62 @@ export async function validateSessionInput({ doctorId, date, startTime, slots })
         errors.push('That start time and slot count run past midnight. Start earlier or use fewer slots.');
     }
 
-    // One session per doctor per day.
-    if (doctorOk && dateOk && await Schedule.exists({ doctor: doctorId, date })) {
+    // One session per doctor per day (the database enforces it too).
+    if (doctorOk && dateOk && await exists('select 1 from schedules where doctor_id = $1 and date = $2', [doctorId, date])) {
         errors.push(`That doctor already has a session on ${date}. Edit or remove it first.`);
     }
 
     return errors;
 }
 
-/** Create a session and its consecutive 1-hour slots (input already validated). */
+/**
+ * Create a session and its consecutive 1-hour slots (input already validated).
+ * One statement inserts both, so a session can never exist without its slots.
+ */
 export async function createSession({ doctorId, date, startTime, slots }) {
     const start = parseTime(startTime);
-    const list = [];
+    const starts = [];
+    const ends = [];
     for (let i = 0; i < Number(slots); i++) {
-        list.push({ start: formatMinutes(start + i * 60), end: formatMinutes(start + (i + 1) * 60) });
+        starts.push(formatMinutes(start + i * 60));
+        ends.push(formatMinutes(start + (i + 1) * 60));
     }
-    return Schedule.create({ doctor: doctorId, date, slots: list });
+    const [session] = await query(
+        `with s as (
+             insert into schedules (doctor_id, date) values ($1, $2) returning id
+         ), sl as (
+             insert into slots (schedule_id, start_time, end_time)
+             select s.id, t.start_time, t.end_time
+             from s, unnest($3::text[], $4::text[]) as t(start_time, end_time)
+         )
+         select id from s`,
+        [doctorId, date, starts, ends],
+    );
+    return session;
 }
 
 /**
- * For each schedule: total slots, booked slots, first start and last end.
+ * Sessions with their doctor and how full they are:
+ * {id, date, doctorId, doctorName, specialty, totalSlots, bookedSlots, start, end}.
  *
- * @param {object[]} schedules lean Schedule documents
- * @returns {Promise<Map<string, {total, booked, start, end}>>}
+ * @param {string} where  SQL condition on `s` (schedules), e.g. 's.date >= $1'
+ * @param {any[]} params  values for its placeholders
+ * @param {string} order  ORDER BY clause
  */
-export async function scheduleCapacity(schedules) {
-    const ids = schedules.map((s) => s._id);
-    const booked = await Appointment.aggregate([
-        { $match: { schedule: { $in: ids } } },
-        { $group: { _id: '$schedule', n: { $sum: 1 } } },
-    ]);
-    const bookedBy = new Map(booked.map((b) => [String(b._id), b.n]));
-    const result = new Map();
-    for (const s of schedules) {
-        const slots = s.slots || [];
-        result.set(String(s._id), {
-            total: slots.length,
-            booked: bookedBy.get(String(s._id)) || 0,
-            start: slots.length ? slots.reduce((m, x) => (x.start < m ? x.start : m), slots[0].start) : null,
-            end: slots.length ? slots.reduce((m, x) => (x.end > m ? x.end : m), slots[0].end) : null,
-        });
-    }
-    return result;
-}
-
-/** A session row as the pages receive it. */
-export function sessionSummary(schedule, capacity, doctor) {
-    const cap = capacity.get(String(schedule._id));
-    return {
-        id: String(schedule._id),
-        date: schedule.date,
-        doctorName: doctor ? doctor.name : undefined,
-        specialty: doctor && doctor.specialty ? doctor.specialty.name : undefined,
-        totalSlots: cap.total,
-        bookedSlots: cap.booked,
-        start: cap.start,
-        end: cap.end,
-    };
+export function listSessions(where, params, order = 's.date, start, d.name') {
+    return query(
+        `select s.id, s.date, s.doctor_id, d.name as doctor_name, sp.name as specialty,
+                coalesce(sl.total, 0) as total_slots, coalesce(ap.booked, 0) as booked_slots,
+                sl.start, sl."end"
+         from schedules s
+         join doctors d on d.id = s.doctor_id
+         join specialties sp on sp.id = d.specialty_id
+         left join (select schedule_id, count(*)::int as total, min(start_time) as start, max(end_time) as "end"
+                    from slots group by schedule_id) sl on sl.schedule_id = s.id
+         left join (select schedule_id, count(*)::int as booked
+                    from appointments group by schedule_id) ap on ap.schedule_id = s.id
+         where ${where}
+         order by ${order}`,
+        params,
+    );
 }

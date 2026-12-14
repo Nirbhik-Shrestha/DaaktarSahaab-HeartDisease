@@ -1,22 +1,46 @@
 /**
- * End-to-end API tests against a throwaway database (daaktarsahab_test).
- * Needs MongoDB running locally:  npm test  (from the project root)
+ * End-to-end API tests against a throwaway database.
+ *
+ *   npm test   (from the project root)
+ *
+ * By default the tests start their own in-memory Postgres (PGlite, Postgres
+ * compiled to WebAssembly), so nothing needs to be installed or running. Set
+ * TEST_DATABASE_URL to run them against a real Postgres instead; its database
+ * name must contain "test", because every table in it is dropped.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { rm } from 'node:fs/promises';
-import path from 'node:path';
-import os from 'node:os';
 
 process.env.JWT_SECRET = 'test-secret';
-process.env.UPLOAD_DIR = path.join(os.tmpdir(), `ds-test-uploads-${process.pid}`);
-const TEST_DB = process.env.TEST_MONGO_URI || 'mongodb://127.0.0.1:27017/daaktarsahab_test';
+// PGlite is a single-session database: one connection, so transactions
+// from different requests can never interleave.
+if (!process.env.TEST_DATABASE_URL) process.env.DATABASE_POOL_MAX = '1';
 
 const { createApp } = await import('../src/app.js');
-const { connectDb, disconnectDb } = await import('../src/db.js');
-const models = await import('../src/models/index.js');
+const db = await import('../src/db.js');
 const { default: bcrypt } = await import('bcryptjs');
 const { dayOf } = await import('../src/lib/dates.js');
+
+let pglite = null;
+
+async function testDatabaseUrl() {
+    const url = process.env.TEST_DATABASE_URL;
+    if (url) {
+        if (!new URL(url).pathname.includes('test')) {
+            throw new Error('TEST_DATABASE_URL must name a database with "test" in it: the tests drop every table.');
+        }
+        return url;
+    }
+    const { PGlite } = await import('@electric-sql/pglite');
+    const { PGLiteSocketServer } = await import('@electric-sql/pglite-socket');
+    const instance = await PGlite.create();
+    const server = new PGLiteSocketServer({ db: instance, port: 0, maxConnections: 1 });
+    await server.start();
+    pglite = { instance, server };
+    return `postgres://postgres:postgres@${server.getServerConn()}/postgres`;
+}
+
+const count = async (table) => (await db.one(`select count(*)::int as n from ${table}`)).n;
 
 let server;
 let base;
@@ -63,13 +87,13 @@ const other = new Client();
 const ctx = {};
 
 before(async () => {
-    await connectDb(TEST_DB);
-    await models.Admin.db.dropDatabase();
-    for (const Model of Object.values(models)) {
-        if (Model?.init && Model.modelName) await Model.init();
+    await db.connectDb(await testDatabaseUrl());
+    if (process.env.TEST_DATABASE_URL) {
+        await db.run('drop schema public cascade; create schema public');
     }
-    await models.Admin.create({ email: 'admin@test.com', password: await bcrypt.hash('admin123', 4) });
-    ctx.cardio = await models.Specialty.create({ name: 'Cardiologist' });
+    await db.applySchema();
+    await db.run('insert into admins (email, password) values ($1, $2)', ['admin@test.com', await bcrypt.hash('admin123', 4)]);
+    ctx.cardio = await db.one("insert into specialties (name) values ('Cardiologist') returning id");
     server = createApp().listen(0);
     await new Promise((resolve) => server.once('listening', resolve));
     base = `http://127.0.0.1:${server.address().port}/api`;
@@ -77,9 +101,11 @@ before(async () => {
 
 after(async () => {
     server?.close();
-    await models.Admin.db.dropDatabase();
-    await disconnectDb();
-    await rm(process.env.UPLOAD_DIR, { recursive: true, force: true });
+    await db.disconnectDb();
+    if (pglite) {
+        await pglite.server.stop();
+        await pglite.instance.close();
+    }
 });
 
 test('changes without the X-Requested-With header are refused (CSRF guard)', async () => {
@@ -100,12 +126,12 @@ test('admin signs in, adds a doctor and a session', async () => {
 
     const added = await admin.post('/admin/doctors', {
         name: 'Asha Shrestha', email: 'asha@test.com', password: 'doctor123', contact: '9812345678',
-        address: 'Kathmandu', nmc: 'NMC-1', specialtyId: String(ctx.cardio._id),
+        address: 'Kathmandu', nmc: 'NMC-1', specialtyId: String(ctx.cardio.id),
     });
     assert.equal(added.status, 201);
     const dup = await admin.post('/admin/doctors', {
         name: 'Asha 2', email: 'asha@test.com', password: 'doctor123', contact: '9812345678',
-        address: 'Kathmandu', nmc: 'NMC-2', specialtyId: String(ctx.cardio._id),
+        address: 'Kathmandu', nmc: 'NMC-2', specialtyId: String(ctx.cardio.id),
     });
     assert.equal(dup.status, 422);
 
@@ -262,6 +288,117 @@ test('chat: conversation opened by booking, messages, read receipts, attachments
     assert.equal((await patient.get('/chat/replies')).status, 400);
 });
 
+test('every page loads for each role, with numbers as numbers', async () => {
+    const ok = async (client, url) => {
+        const res = await client.get(url);
+        assert.equal(res.status, 200, `${url} -> ${res.status} ${JSON.stringify(res.data)}`);
+        return res.data;
+    };
+
+    const adminDash = await ok(admin, '/admin/dashboard');
+    assert.deepEqual(adminDash.totals, { doctors: 1, patients: 2, specialties: 1, appointments: 1, upcoming: 1 });
+    assert.equal(adminDash.nextAppointments[0].patientName, 'Ram Thapa');
+    assert.equal(adminDash.nextSessions[0].totalSlots, 3);
+    assert.equal(adminDash.nextSessions[0].bookedSlots, 1);
+    assert.equal((await ok(admin, '/admin/specialties')).specialties[0].name, 'Cardiologist');
+    assert.equal((await ok(admin, '/admin/doctors')).doctors[0].specialtyId, String(ctx.cardio.id));
+    const adminPatients = (await ok(admin, '/admin/patients')).patients;
+    assert.equal(adminPatients.find((p) => p.name === 'Ram Thapa').appointments, 1);
+    assert.equal((await ok(admin, '/admin/sessions')).sessions[0].start, '09:00');
+    assert.equal((await ok(admin, '/admin/doctor-options')).doctors.length, 1);
+    assert.equal((await ok(admin, '/admin/appointments')).appointments.length, 1);
+    await ok(admin, '/admin/logs');
+
+    const doctorDash = await ok(doctor, '/doctor/dashboard');
+    assert.equal(doctorDash.upcomingCount, 1);
+    assert.equal(doctorDash.freeSlots, 2);
+    assert.equal(doctorDash.patients[0].name, 'Ram Thapa');
+    assert.equal(doctorDash.nextVisits[0].sharedReadingId, ctx.readingId);
+    assert.equal(doctorDash.nextVisits[0].conversationId, ctx.cid);
+    assert.equal(doctorDash.nextVisits[0].patientId, undefined);
+    const visit = (await ok(doctor, `/doctor/appointments/${ctx.appointmentId}`)).appointment;
+    assert.equal(visit.canRecord, false);
+    assert.equal(visit.start, '09:00');
+    const doctorPatients = (await ok(doctor, '/doctor/patients')).patients;
+    assert.equal(doctorPatients[0].visits, 1);
+    assert.equal(typeof doctorPatients[0].age, 'number');
+    assert.equal((await ok(doctor, '/doctor/sessions')).upcoming[0].end, '12:00');
+    assert.equal((await ok(doctor, '/doctor/profile')).profile.specialty, 'Cardiologist');
+
+    const patientDash = await ok(patient, '/patient/dashboard');
+    assert.equal(patientDash.nextVisit.doctorName, 'Asha Shrestha');
+    assert.equal(patientDash.checks.length, 1);
+    assert.equal((await ok(patient, '/patient/doctors')).doctors[0].upcomingSessions, 1);
+    assert.equal((await ok(patient, '/patient/doctors?search=asha')).doctors.length, 1);
+    assert.equal((await ok(patient, '/patient/doctors?search=nobody_%')).doctors.length, 0);
+    assert.equal((await ok(patient, '/patient/cardiologists')).doctors.length, 1);
+    assert.equal((await ok(patient, '/patient/sessions?search=cardio')).sessions.length, 1);
+    assert.equal((await ok(patient, `/patient/sessions?search=${addDays(2)}`)).sessions.length, 1);
+    assert.equal((await ok(patient, `/patient/sessions?doctor=${ctx.doctorId}`)).doctorName, 'Asha Shrestha');
+    const mine = await ok(patient, '/patient/appointments');
+    assert.equal(mine.upcoming[0].sharedReadingId, ctx.readingId);
+    assert.equal(mine.upcoming[0].conversationId, ctx.cid);
+    assert.equal((await ok(patient, '/patient/readings')).readings[0].shared, true);
+    const profile = await ok(patient, '/patient/profile');
+    assert.equal(profile.checkCount, 1);
+    assert.equal(profile.profile.dob, '1980-01-01');
+    assert.equal(profile.profile.number, 1);
+
+    const chats = (await ok(doctor, '/chat/conversations')).conversations;
+    assert.equal(chats[0].name, 'Ram Thapa');
+    assert.equal(chats[0].last.preview, 'Shared a heart check');
+    assert.equal((await ok(patient, '/chat/conversations')).conversations[0].name, 'Dr. Asha Shrestha');
+    assert.equal((await ok(patient, '/chat/readings')).readings.length, 1);
+    const older = await ok(patient, `/chat/conversations/${ctx.cid}/messages?before=${ctx.cardMessageId}`);
+    assert.equal(older.messages.length, 2);
+    assert.equal(older.hasOlder, false);
+});
+
+test('profile changes keep phone numbers unique; text with a NUL character is refused', async () => {
+    const details = { name: 'Ram Thapa', email: 'ram@test.com', contact: '9801111111', address: 'Pokhara', dob: '1980-01-01' };
+    const saved = await patient.put('/patient/profile', details);
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.profile.address, 'Pokhara');
+    const clash = await patient.put('/patient/profile', { ...details, contact: '9802222222' });
+    assert.equal(clash.status, 422);
+    assert.deepEqual(clash.data.errors, ['That phone number is already used by another account.']);
+
+    const form = new FormData();
+    form.append('body', 'bad \0 byte');
+    assert.equal((await patient.request('POST', `/chat/conversations/${ctx.cid}/messages`, { form })).status, 422);
+    const contact = await patient.post('/public/contact', { name: 'A\0', email: 'a@test.com', subject: 'Hi', message: 'Hello' });
+    assert.equal(contact.status, 400);
+    assert.equal((await patient.post('/public/contact', { name: 'A', email: 'a@test.com', subject: 'Hi', message: 'Hello' })).status, 201);
+    const stats = await patient.get('/public/stats');
+    assert.deepEqual(stats.data, { doctors: 1, specialties: 1, cardiologists: 1, sessions: 1 });
+});
+
+test('a doctor records a visit, and the patient sees the notes', async () => {
+    const created = await admin.post('/admin/sessions', { doctorId: ctx.doctorId, date: addDays(0), startTime: '00:00', slots: 1 });
+    assert.equal(created.status, 201);
+    const todays = (await patient.get(`/patient/sessions?doctor=${ctx.doctorId}`)).data.sessions.find((s) => s.date === addDays(0));
+    const slot = (await patient.get(`/patient/sessions/${todays.id}`)).data.session.slots[0];
+    const booked = await patient.post('/patient/appointments', { slotId: slot.id });
+    assert.equal(booked.status, 201);
+
+    const id = booked.data.appointment.id;
+    assert.equal((await doctor.put(`/doctor/appointments/${id}`, { status: 'done', notes: '' })).status, 422);
+    assert.equal((await doctor.put(`/doctor/appointments/${id}`, { status: 'completed', notes: 'Walk daily.' })).status, 200);
+    const first = (await doctor.get(`/doctor/appointments/${id}`)).data.appointment;
+    assert.equal(first.status, 'completed');
+    assert.ok(first.notesUpdatedAt);
+
+    // Same notes again: the "updated" time stays put.
+    await doctor.put(`/doctor/appointments/${id}`, { status: 'completed', notes: 'Walk daily.' });
+    assert.equal((await doctor.get(`/doctor/appointments/${id}`)).data.appointment.notesUpdatedAt, first.notesUpdatedAt);
+
+    assert.equal((await patient.get('/patient/dashboard')).data.latestNote.notes, 'Walk daily.');
+    // A recorded visit cannot be cancelled by the patient.
+    assert.equal((await patient.del(`/patient/appointments/${id}`)).status, 409);
+    const context = await patient.get(`/chat/conversations/${ctx.cid}/context`);
+    assert.equal(context.data.context.last.status, 'completed');
+});
+
 test('cancelling keeps the reading and the chat; deleting a reading blanks its chat card', async () => {
     assert.equal((await patient.del(`/patient/appointments/${ctx.appointmentId}`)).status, 200);
     const reading = await patient.get(`/patient/readings/${ctx.readingId}`);
@@ -279,7 +416,7 @@ test('doctor sessions: only empty ones can be removed by the doctor', async () =
     const added = await doctor.post('/doctor/sessions', { date: addDays(3), startTime: '10:00', slots: 2 });
     assert.equal(added.status, 201);
     const sessions = await doctor.get('/doctor/sessions');
-    assert.equal(sessions.data.upcoming.length, 2);
+    assert.equal(sessions.data.upcoming.length, 3); // in 2 days, today, in 3 days
 
     const fresh = sessions.data.upcoming.find((s) => s.date === addDays(3));
     const slot = (await other.get(`/patient/sessions/${fresh.id}`)).data.session.slots[0];
@@ -305,10 +442,12 @@ test('password reset: link works once, then expires', async () => {
 
 test('removing a doctor removes their sessions, appointments and chats', async () => {
     assert.equal((await admin.del(`/admin/doctors/${ctx.doctorId}`)).status, 200);
-    assert.equal(await models.Schedule.countDocuments(), 0);
-    assert.equal(await models.Appointment.countDocuments(), 0);
-    assert.equal(await models.Conversation.countDocuments(), 0);
-    assert.equal(await models.Message.countDocuments(), 0);
+    // The foreign keys' ON DELETE CASCADE did all of this.
+    for (const table of ['schedules', 'slots', 'appointments', 'conversations', 'messages', 'attachments', 'quick_replies']) {
+        assert.equal(await count(table), 0, `${table} should be empty`);
+    }
+    // Patients and their heart checks are not the doctor's to remove.
+    assert.equal(await count('patients'), 2);
     // The doctor's sign-in stops working at once.
     assert.equal((await doctor.get('/doctor/dashboard')).status, 401);
 });

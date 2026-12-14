@@ -4,7 +4,7 @@ import { config } from './config.js';
 import { loadModel } from './ml/predict.js';
 
 await connectDb();
-console.log(`MongoDB connected: ${config.mongoUri}`);
+console.log(`Database connected: ${new URL(config.databaseUrl).host}`);
 
 try {
     loadModel();

@@ -8,8 +8,8 @@
  */
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
-import { ACCOUNT_MODELS } from '../models/index.js';
-import { httpError } from '../lib/http.js';
+import { ACCOUNT_TABLES, one } from '../db.js';
+import { httpError, isId } from '../lib/http.js';
 
 export const COOKIE_NAME = 'ds_session';
 const TOKEN_TTL = '12h';
@@ -23,7 +23,7 @@ const cookieOptions = () => ({
 });
 
 export function signIn(res, role, account) {
-    const token = jwt.sign({ sub: String(account._id), role }, config.jwtSecret, { expiresIn: TOKEN_TTL });
+    const token = jwt.sign({ sub: String(account.id), role }, config.jwtSecret, { expiresIn: TOKEN_TTL });
     res.cookie(COOKIE_NAME, token, cookieOptions());
 }
 
@@ -41,9 +41,10 @@ export async function currentAccount(req) {
     } catch {
         return null;
     }
-    const Model = ACCOUNT_MODELS[payload.role];
-    if (!Model) return null;
-    const account = await Model.findById(payload.sub);
+    const table = ACCOUNT_TABLES[payload.role];
+    if (!table || !isId(payload.sub)) return null;
+    // The table name comes from our own fixed list, never from the request.
+    const account = await one(`select * from ${table} where id = $1`, [payload.sub]);
     return account ? { role: payload.role, account } : null;
 }
 
@@ -79,7 +80,7 @@ export function requireSameSite(req, res, next) {
 /** The signed-in account as the React app sees it. */
 export function accountSummary(role, account) {
     return {
-        id: String(account._id),
+        id: String(account.id),
         role,
         email: account.email,
         name: role === 'admin' ? 'Admin' : account.name,
